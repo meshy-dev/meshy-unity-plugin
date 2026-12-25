@@ -32,7 +32,11 @@ public class MeshyBridgeWindow : EditorWindow
 	static bool _serverStop;
 	static TcpListener listener;
 
+	const string PluginVersion = "0.2.6";
+
 	static readonly Queue<MeshTransfer> importQueue = new();
+	// Goes up on every stop (under the importQueue lock), so a download that outlives its server is not imported
+	static int _serverSession;
 
 	public static bool IsRunning { get; set; }
 
@@ -47,6 +51,41 @@ public class MeshyBridgeWindow : EditorWindow
 		public string path;
 		public string name;
 		public int frameRate;
+		[NonSerialized] internal ImportOutcome outcome;
+	}
+
+	// What came out of one /import request; a zip can hold several models
+	internal class ImportOutcome
+	{
+		public readonly string id;
+		readonly int? expectedAnimations;
+		readonly List<string> animations = new();
+		string error;
+
+		public ImportOutcome(string id, int? expectedAnimations)
+		{
+			this.id = id;
+			this.expectedAnimations = expectedAnimations;
+		}
+
+		// An empty list was sent: Unity would add a clip that holds the rest pose
+		public bool RigOnly => expectedAnimations == 0;
+
+		public void AddAnimations(IEnumerable<string> names) => animations.AddRange(names);
+
+		public void Fail(string message)
+		{
+			Debug.LogError($"[Meshy Bridge] Import failed: {message}");
+			error ??= message;
+		}
+
+		public void Finish()
+		{
+			if (error != null)
+				MeshyImportResults.SetError(id, error);
+			else
+				MeshyImportResults.SetImported(id, animations.ToArray(), expectedAnimations);
+		}
 	}
 
 	[MenuItem("Meshy/Bridge")]
@@ -103,7 +142,8 @@ public class MeshyBridgeWindow : EditorWindow
 		try
 		{
 			_serverStop = false;
-			serverThread = new Thread(RunServer) { IsBackground = true };
+			int session = _serverSession;
+			serverThread = new Thread(() => RunServer(session)) { IsBackground = true };
 			serverThread.Start();
 		}
 		catch (Exception e)
@@ -121,7 +161,7 @@ public class MeshyBridgeWindow : EditorWindow
 		Debug.Log("[Meshy Bridge] Guard thread shutting down server");
 	}
 
-	static void RunServer()
+	static void RunServer(int session)
 	{
 		try
 		{
@@ -141,7 +181,7 @@ public class MeshyBridgeWindow : EditorWindow
 				{
 					// One pool thread per connection, so a slow download never blocks /status
 					TcpClient client = listener.AcceptTcpClient();
-					ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+					ThreadPool.QueueUserWorkItem(_ => HandleClient(client, session));
 				}
 				Thread.Sleep(100);
 			}
@@ -168,6 +208,16 @@ public class MeshyBridgeWindow : EditorWindow
 
 		Debug.Log("[Meshy Bridge] Stopping server");
 		_serverStop = true;
+		lock (importQueue)
+		{
+			_serverSession++;
+			while (importQueue.Count > 0)
+			{
+				MeshTransfer transfer = importQueue.Dequeue();
+				MeshyImportResults.SetError(transfer.outcome.id, "bridge stopped");
+				CleanupTempFile(transfer.path);
+			}
+		}
 
 		if (!blocking) return;
 
@@ -187,11 +237,11 @@ public class MeshyBridgeWindow : EditorWindow
 		public BridgeException(int status, string message) : base(message) { Status = status; }
 	}
 
-	static void HandleClient(TcpClient client)
+	static void HandleClient(TcpClient client, int session)
 	{
 		using (client)
 		using (NetworkStream stream = client.GetStream())
-			ProcessClientRequest(stream);
+			ProcessClientRequest(stream, session);
 	}
 
 	// Reads the headers, then exactly Content-Length body bytes. Returns false if the peer sent nothing.
@@ -243,22 +293,17 @@ public class MeshyBridgeWindow : EditorWindow
 		return true;
 	}
 
-	static void ProcessClientRequest(NetworkStream stream)
+	static void ProcessClientRequest(NetworkStream stream, int session)
 	{
 		string origin = "";
 		try
 		{
-			Debug.Log("[Meshy Bridge] Processing request");
 			if (!TryReadRequest(stream, out string[] requestLines, out string body))
 				return;
-			Debug.Log($"[Meshy Bridge] Received request:\n{string.Join("\r\n", requestLines)}\n{body}");
 
 			string[] requestParts = requestLines[0].Split(' ');
 			if (requestParts.Length < 2)
-			{
-				Debug.LogWarning("[Meshy Bridge] Invalid request format: " + requestLines[0]);
 				throw new BridgeException(400, "Invalid request format");
-			}
 
 			string method = requestParts[0];
 			string path = requestParts[1];
@@ -276,12 +321,22 @@ public class MeshyBridgeWindow : EditorWindow
 				return;
 			}
 
+			if (method == "GET" && path.Split('?')[0] == "/import_result")
+			{
+				if (!string.IsNullOrEmpty(origin) && !IsAllowedOrigin(origin))
+					throw new BridgeException(403, "origin not allowed");
+				string id = MeshyImportResults.IdFromPath(path) ?? throw new BridgeException(400, "missing or invalid id");
+				string result = MeshyImportResults.Get(id) ?? throw new BridgeException(404, "import not found");
+				SendJsonResponse(stream, origin, 200, result);
+				return;
+			}
+
 			if (method == "POST" && path == "/import")
 			{
 				// A cross-site "simple" POST skips preflight, so refuse foreign origins here; no Origin means a local tool
 				if (!string.IsNullOrEmpty(origin) && !IsAllowedOrigin(origin))
 					throw new BridgeException(403, "origin not allowed");
-				ProcessImportRequest(stream, body, origin);
+				ProcessImportRequest(stream, body, origin, session);
 				return;
 			}
 
@@ -294,7 +349,7 @@ public class MeshyBridgeWindow : EditorWindow
 		}
 		catch (Exception e)
 		{
-			Debug.LogError($"[Meshy Bridge] Error processing request: {e.GetType().Name} - {e.Message}\n{e.StackTrace}");
+			Debug.LogError($"[Meshy Bridge] Error processing request: {e.GetType().Name}\n{e.StackTrace}");
 			SendErrorResponse(stream, origin, 500, "internal error");
 		}
 	}
@@ -306,7 +361,13 @@ public class MeshyBridgeWindow : EditorWindow
 		public string message;
 	}
 
-	static void ProcessImportRequest(NetworkStream stream, string jsonBody, string origin)
+	[Serializable]
+	class ImportAcceptedData : ImportResponseData
+	{
+		public string import_id;
+	}
+
+	static void ProcessImportRequest(NetworkStream stream, string jsonBody, string origin, int session)
 	{
 		jsonBody = jsonBody.Trim();
 		if (!jsonBody.StartsWith("{") || !jsonBody.EndsWith("}"))
@@ -333,7 +394,7 @@ public class MeshyBridgeWindow : EditorWindow
 			Debug.Log($"[Meshy Bridge] Deleted existing file: {filePath}");
 		}
 
-		Debug.Log($"[Meshy Bridge] Downloading: {data.url}");
+		Debug.Log($"[Meshy Bridge] Downloading a model from {uri.Host}");
 		string fileExtension;
 		try
 		{
@@ -358,19 +419,31 @@ public class MeshyBridgeWindow : EditorWindow
 		filePath = finalPath;
 		Debug.Log($"[Meshy Bridge] File saved: {filePath}");
 
+		string importId = null;
 		lock (importQueue)
 		{
-			importQueue.Enqueue(
-				new()
-				{
-					file_format = fileExtension.Substring(1),
-					path = filePath,
-					name = data.name ?? "",
-					frameRate = data.frameRate
-				});
+			if (session == _serverSession)
+			{
+				importId = MeshyImportResults.Create();
+				importQueue.Enqueue(
+					new()
+					{
+						file_format = fileExtension.Substring(1),
+						path = filePath,
+						name = data.name ?? "",
+						frameRate = data.frameRate,
+						outcome = new(importId, MeshyImportResults.ExpectedAnimationCount(jsonBody))
+					});
+			}
+		}
+		if (importId == null)
+		{
+			CleanupTempFile(filePath);
+			throw new BridgeException(500, "bridge stopped");
 		}
 
-		SendJsonResponse(stream, origin, 200, "ok", "File queued for import");
+		SendJsonResponse(stream, origin, 200, JsonUtility.ToJson(
+			new ImportAcceptedData { status = "ok", message = "File queued for import", import_id = importId }));
 		Debug.Log("[Meshy Bridge] Response sent");
 	}
 
@@ -389,7 +462,7 @@ public class MeshyBridgeWindow : EditorWindow
 		}
 		catch (Exception e)
 		{
-			Debug.LogWarning($"[Meshy Bridge] Download error: {e.GetType().Name} - {e.Message}");
+			Debug.LogWarning($"[Meshy Bridge] Download error: {e.GetType().Name}, {e.InnerException?.GetType().Name}");
 			throw new BridgeException(502, "download failed: network error");
 		}
 
@@ -467,6 +540,7 @@ public class MeshyBridgeWindow : EditorWindow
 		public string status = "ok";
 		public string dcc = "unity";
 		public string version;
+		public string plugin_version;
 	}
 
 	static void SendStatusResponse(NetworkStream stream, string origin)
@@ -475,24 +549,13 @@ public class MeshyBridgeWindow : EditorWindow
 		{
 			dcc = "unity",
 			status = "ok",
-			version = Application.unityVersion
+			version = Application.unityVersion,
+			plugin_version = PluginVersion
 		};
 
 		string jsonResponse = JsonUtility.ToJson(responseData);
 
-		string response = string.Join(
-			"\r\n",
-			"HTTP/1.1 200 OK",
-			$"Access-Control-Allow-Origin: {GetAllowedOrigin(origin)}",
-			"Content-Type: application/json; charset=utf-8",
-			"Connection: close",
-			$"Content-Length: {jsonResponse.Length}",
-			"",
-			jsonResponse);
-
-		byte[] responseBytes = Encoding.UTF8.GetBytes(response);
-		stream.Write(responseBytes, 0, responseBytes.Length);
-		stream.Flush();
+		SendJsonResponse(stream, origin, 200, jsonResponse);
 
 		Debug.Log($"[Meshy Bridge] Status response sent: {jsonResponse}");
 	}
@@ -504,7 +567,7 @@ public class MeshyBridgeWindow : EditorWindow
 	{
 		try
 		{
-			SendJsonResponse(stream, origin, code, "error", message);
+			SendJsonResponse(stream, origin, code, JsonUtility.ToJson(new ImportResponseData { status = "error", message = message }));
 		}
 		catch (Exception e)
 		{
@@ -512,7 +575,7 @@ public class MeshyBridgeWindow : EditorWindow
 		}
 	}
 
-	static void SendJsonResponse(NetworkStream stream, string origin, int code, string status, string message)
+	static void SendJsonResponse(NetworkStream stream, string origin, int code, string json)
 	{
 		string reason = code switch
 		{
@@ -524,7 +587,7 @@ public class MeshyBridgeWindow : EditorWindow
 			502 => "Bad Gateway",
 			_ => "Internal Server Error"
 		};
-		byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(new ImportResponseData { status = status, message = message }));
+		byte[] body = Encoding.UTF8.GetBytes(json);
 		string head = string.Join(
 			"\r\n",
 			$"HTTP/1.1 {code} {reason}",
@@ -566,6 +629,7 @@ public class MeshyBridgeWindow : EditorWindow
 
 	static void ProcessMeshTransfer(MeshTransfer transfer)
 	{
+		MeshyImportResults.SetImporting(transfer.outcome.id);
 		try
 		{
 			string fileExtension = Path.GetExtension(transfer.path)?.ToLower();
@@ -584,12 +648,49 @@ public class MeshyBridgeWindow : EditorWindow
 		}
 		catch (Exception e)
 		{
-			Debug.LogError($"[Meshy Bridge] Error processing mesh: {e.Message}");
+			LogException(e);
+			transfer.outcome.Fail("Unity could not read the downloaded file");
 		}
 		finally
 		{
 			CleanupTempFile(transfer.path);
 		}
+
+		// Runs after the scene placements queued above
+		EditorApplication.delayCall += transfer.outcome.Finish;
+	}
+
+	// The message is left out: it can hold file names, which can be animation names
+	static void LogException(Exception e) => Debug.LogWarning($"[Meshy Bridge] {e.GetType().Name}\n{e.StackTrace}");
+
+	static void PlaceLater(ImportOutcome outcome, GameObject importedObject, Action<GameObject> place)
+	{
+		EditorApplication.delayCall += () =>
+		{
+			try
+			{
+				if (PrefabUtility.InstantiatePrefab(importedObject) is GameObject sceneObject)
+					place(sceneObject);
+				else
+					outcome.Fail("the model was imported but could not be placed in the scene");
+			}
+			catch (Exception e)
+			{
+				LogException(e);
+				outcome.Fail("the model was imported but could not be placed in the scene");
+			}
+		};
+	}
+
+	/// <summary>The animations Unity made from a model file, under the names they have in that file.</summary>
+	static IEnumerable<string> ReadAnimationNames(string assetPath)
+	{
+		ModelImporterClipAnimation[] takes = AssetImporter.GetAtPath(assetPath) is ModelImporter importer
+			? importer.defaultClipAnimations
+			: Array.Empty<ModelImporterClipAnimation>();
+		return AssetDatabase.LoadAllAssetsAtPath(assetPath).OfType<AnimationClip>()
+			.Where(clip => !clip.name.StartsWith("__preview__", StringComparison.Ordinal))
+			.Select(clip => takes.Count(take => take.name == clip.name) == 1 ? takes.First(take => take.name == clip.name).takeName : clip.name);
 	}
 
 	static void ImportModelWithMaterial(MeshTransfer transfer)
@@ -615,7 +716,7 @@ public class MeshyBridgeWindow : EditorWindow
 
 			if (!File.Exists(transfer.path))
 			{
-				Debug.LogError($"[Meshy Bridge] Source file not found: {transfer.path}");
+				transfer.outcome.Fail("the downloaded model is missing");
 				return;
 			}
 
@@ -626,7 +727,7 @@ public class MeshyBridgeWindow : EditorWindow
 			if (AssetImporter.GetAtPath(relativePath) is ModelImporter importer)
 			{
 				importer.animationType = ModelImporterAnimationType.Generic;
-				importer.importAnimation = true;
+				importer.importAnimation = !transfer.outcome.RigOnly;
 
 				if (transfer.file_format.ToLower() == "glb")
 				{
@@ -636,14 +737,19 @@ public class MeshyBridgeWindow : EditorWindow
 					if (clips.Length > 1)
 					{
 						Debug.Log($"[Meshy Bridge] Found {clips.Length} animation clips in GLB file");
-						foreach (AnimationClip clip in clips)
-							Debug.Log($"[Meshy Bridge] Animation clip: {clip.name}");
 					}
 				}
 			}
 
 			GameObject importedObject = AssetDatabase.LoadAssetAtPath<GameObject>(relativePath);
-			if (importedObject == null) return;
+			if (importedObject == null)
+			{
+				transfer.outcome.Fail(extension == ".glb"
+					? "Unity could not import this GLB; it needs a glTF importer package"
+					: "Unity could not import this model");
+				return;
+			}
+			transfer.outcome.AddAnimations(ReadAnimationNames(relativePath));
 
 			importedObject.name = uniqueFileName;
 
@@ -652,10 +758,8 @@ public class MeshyBridgeWindow : EditorWindow
 			EditorUtility.SetDirty(importedObject);
 			AssetDatabase.SaveAssets();
 
-			EditorApplication.delayCall += () =>
+			PlaceLater(transfer.outcome, importedObject, sceneObject =>
 			{
-				if (PrefabUtility.InstantiatePrefab(importedObject) is not GameObject sceneObject) return;
-
 				sceneObject.transform.position = Vector3.zero;
 				sceneObject.transform.localScale = Vector3.one;
 
@@ -692,13 +796,14 @@ public class MeshyBridgeWindow : EditorWindow
 				Selection.activeGameObject = sceneObject;
 				EditorSceneManager.MarkSceneDirty(sceneObject.scene);
 
-				Debug.Log($"[Meshy Bridge] Model successfully added to scene: {sceneObject.name}");
-			};
+				Debug.Log("[Meshy Bridge] Model successfully added to scene");
+			});
 			Debug.Log($"[Meshy Bridge] Model imported successfully: {relativePath}, Name: {uniqueFileName}");
 		}
 		catch (Exception e)
 		{
-			Debug.LogError($"[Meshy Bridge] Model import failed: {e.Message}\n{e.StackTrace}");
+			LogException(e);
+			transfer.outcome.Fail("Unity could not import this model");
 		}
 	}
 
@@ -752,25 +857,32 @@ public class MeshyBridgeWindow : EditorWindow
 			
 		ZipFile.ExtractToDirectory(transfer.path, extractPath);
 
-		foreach (string file in Directory.GetFiles(extractPath, "*.glb", SearchOption.AllDirectories))
+		string[] glbFiles = Directory.GetFiles(extractPath, "*.glb", SearchOption.AllDirectories);
+		string[] fbxFiles = Directory.GetFiles(extractPath, "*.fbx", SearchOption.AllDirectories);
+		if (glbFiles.Length + fbxFiles.Length == 0)
+			transfer.outcome.Fail("the zip contains no GLB or FBX file");
+
+		foreach (string file in glbFiles)
 		{
 			ImportModelWithMaterial(
 				new()
 				{
 					file_format = "glb",
 					path = file,
-					name = transfer.name
+					name = transfer.name,
+					outcome = transfer.outcome
 				});
 		}
 
-		foreach (string file in Directory.GetFiles(extractPath, "*.fbx", SearchOption.AllDirectories))
+		foreach (string file in fbxFiles)
 		{
 			ImportFBXWithTextures(
 				new()
 				{
 					file_format = "fbx",
 					path = file,
-					name = transfer.name
+					name = transfer.name,
+					outcome = transfer.outcome
 				});
 		}
 
@@ -800,7 +912,7 @@ public class MeshyBridgeWindow : EditorWindow
 
 			if (!File.Exists(transfer.path))
 			{
-				Debug.LogError($"[Meshy Bridge] Source FBX file not found: {transfer.path}");
+				transfer.outcome.Fail("the downloaded model is missing");
 				return;
 			}
 
@@ -808,9 +920,21 @@ public class MeshyBridgeWindow : EditorWindow
 			AssetDatabase.Refresh();
 
 			AssetDatabase.ImportAsset(fbxRelativePath, ImportAssetOptions.ForceUpdate);
+			if (transfer.outcome.RigOnly && AssetImporter.GetAtPath(fbxRelativePath) is ModelImporter importer)
+			{
+				importer.importAnimation = false;
+				importer.SaveAndReimport();
+			}
 
 			GameObject importedObject = AssetDatabase.LoadAssetAtPath<GameObject>(fbxRelativePath);
-			if (!importedObject) return;
+			string[] animations = ReadAnimationNames(fbxRelativePath).ToArray();
+			// Unity makes an empty object out of a file it cannot read
+			if (!importedObject || (animations.Length == 0 && importedObject.transform.childCount == 0 && !importedObject.GetComponent<Renderer>()))
+			{
+				transfer.outcome.Fail("Unity could not import this FBX");
+				return;
+			}
+			transfer.outcome.AddAnimations(animations);
 			importedObject.name = modelName;
 
 			string sourceDir = Path.GetDirectoryName(transfer.path);
@@ -828,7 +952,7 @@ public class MeshyBridgeWindow : EditorWindow
 				// No per-channel PNG maps shipped with this FBX. Fall back to the
 				// FBX-embedded textures (may be lossy, no metallic/roughness/emission
 				// split); the heuristic matcher needs them copied into the project.
-				Debug.LogWarning($"[Meshy Bridge] No per-channel PNG maps found next to {fbxFileName}; falling back to FBX-embedded textures (may be lossy, no metallic/roughness/emission split).");
+				Debug.LogWarning("[Meshy Bridge] No per-channel PNG maps found next to the FBX; falling back to FBX-embedded textures (may be lossy, no metallic/roughness/emission split).");
 				ImportTextureFiles(sourceDir, modelDir);
 				FixMaterialTextureReferences(importedObject, modelDir);
 			}
@@ -836,10 +960,8 @@ public class MeshyBridgeWindow : EditorWindow
 			EditorUtility.SetDirty(importedObject);
 			AssetDatabase.SaveAssets();
 
-			EditorApplication.delayCall += () =>
+			PlaceLater(transfer.outcome, importedObject, sceneObject =>
 			{
-				if (PrefabUtility.InstantiatePrefab(importedObject) is not GameObject sceneObject) return;
-
 				sceneObject.transform.position = Vector3.zero;
 				sceneObject.transform.localScale = Vector3.one;
 
@@ -871,14 +993,15 @@ public class MeshyBridgeWindow : EditorWindow
 				Selection.activeGameObject = sceneObject;
 				EditorSceneManager.MarkSceneDirty(sceneObject.scene);
 
-				Debug.Log($"[Meshy Bridge] FBX model successfully added to scene: {sceneObject.name}");
-			};
+				Debug.Log("[Meshy Bridge] FBX model successfully added to scene");
+			});
 
-			Debug.Log($"[Meshy Bridge] FBX model imported successfully: {fbxRelativePath}");
+			Debug.Log($"[Meshy Bridge] FBX model imported successfully: {modelDir}");
 		}
 		catch (Exception e)
 		{
-			Debug.LogError($"[Meshy Bridge] FBX import failed: {e.Message}\n{e.StackTrace}");
+			LogException(e);
+			transfer.outcome.Fail("Unity could not import this FBX");
 		}
 	}
 
