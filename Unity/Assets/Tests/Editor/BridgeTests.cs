@@ -238,10 +238,10 @@ public class ImportResultsTests
 	[TestCase("{\"animation_names\":[1,2]}", null)]
 	[TestCase("{\"animation_names\":\"walk\"}", null)]
 	[TestCase("{\"name\":\"\\\"animation_names\\\":[]\"}", null)]
-	[TestCase("{\"animation_names\":[]}", 0)]
-	[TestCase("{ \"animation_names\" : [ \"a\" , \"b],\\\"\", \"走\\\\\" ] }", 3)]
-	public void MissingAndEmptyListsDiffer(string json, int? expected) =>
-		Assert.AreEqual(expected, MeshyImportResults.ExpectedAnimationCount(json));
+	[TestCase("{\"animation_names\":[]}", new string[0])]
+	[TestCase("{ \"animation_names\" : [ \"a\" , \"b],\\\"\", \"走\\\\\" ] }", new[] { "a", "b],\"", "走\\" })]
+	public void MissingAndEmptyListsDiffer(string json, string[] expected) =>
+		Assert.AreEqual(expected, MeshyImportResults.RequestedAnimations(json));
 
 	[Test]
 	public void ForgetsOldResults()
@@ -274,12 +274,15 @@ public class ImportResultsTests
 		Assert.IsNotNull(MeshyImportResults.Get(done[1]));
 	}
 
-	[Test]
-	public void ExtraAnimationsAreListedButNotCounted()
+	[TestCase(new[] { "walk", "rest" }, new[] { "walk" }, 1)]
+	[TestCase(new[] { "walk", "run" }, new[] { "walk", "jump" }, 1)]
+	[TestCase(new[] { "walk", "walk" }, new[] { "walk", "walk" }, 2)]
+	[TestCase(new[] { "walk" }, new[] { "walk", "walk" }, 1)]
+	public void OnlyRequestedAnimationsCount(string[] imported, string[] requested, int count)
 	{
 		string id = MeshyImportResults.Create();
-		MeshyImportResults.SetImported(id, new[] { "walk", "rest" }, 1);
-		StringAssert.Contains("[\"walk\",\"rest\"],\"imported_animation_count\":1,\"expected_animation_count\":1", MeshyImportResults.Get(id));
+		MeshyImportResults.SetImported(id, imported, requested);
+		StringAssert.EndsWith($"[\"{string.Join("\",\"", imported)}\"],\"imported_animation_count\":{count},\"expected_animation_count\":{requested.Length}}}", MeshyImportResults.Get(id));
 	}
 }
 

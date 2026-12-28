@@ -54,6 +54,12 @@ internal static class MeshyImportResults
 		public int imported_animation_count;
 	}
 
+	[Serializable]
+	class RequestData
+	{
+		public string[] animation_names;
+	}
+
 	// JsonUtility cannot leave a field out, so the optional count has its own type
 	[Serializable]
 	class ImportedDataWithExpected : ImportedData
@@ -91,11 +97,24 @@ internal static class MeshyImportResults
 	/// <summary>The message goes to the web page: no URL, local path or animation name.</summary>
 	public static void SetError(string id, string message) => Set(id, new ErrorData { status = "error", message = message }, true);
 
-	/// <summary>The count never exceeds the expected one. A renamed animation counts as imported; clients compare the names themselves.</summary>
-	public static void SetImported(string id, string[] animations, int? expectedCount) =>
-		Set(id, expectedCount is { } expected
-			? new ImportedDataWithExpected { status = "ok", imported_animations = animations, imported_animation_count = Math.Min(animations.Length, expected), expected_animation_count = expected }
-			: new ImportedData { status = "ok", imported_animations = animations, imported_animation_count = animations.Length }, true);
+	/// <summary>With a requested list, the count is how many of those animations arrived; others are only named.</summary>
+	public static void SetImported(string id, string[] animations, string[] requested)
+	{
+		if (requested == null)
+		{
+			Set(id, new ImportedData { status = "ok", imported_animations = animations, imported_animation_count = animations.Length }, true);
+			return;
+		}
+		List<string> missing = requested.ToList();
+		foreach (string name in animations) missing.Remove(name);
+		Set(id, new ImportedDataWithExpected
+		{
+			status = "ok",
+			imported_animations = animations,
+			imported_animation_count = requested.Length - missing.Count,
+			expected_animation_count = requested.Length
+		}, true);
+	}
 
 	/// <summary>The JSON reply for an import, or null when it is unknown or forgotten.</summary>
 	public static string Get(string id)
@@ -115,14 +134,15 @@ internal static class MeshyImportResults
 	}
 
 	/// <summary>
-	/// Length of animation_names in an /import body, or null when it was not sent or is not a list of strings.
+	/// The animation_names of an /import body, or null when it was not sent or is not a list of strings.
 	/// JsonUtility cannot tell a missing list from an empty one, and an empty one means a rig without animations.
 	/// </summary>
-	public static int? ExpectedAnimationCount(string json)
+	public static string[] RequestedAnimations(string json)
 	{
 		const string text = @"""(?:[^""\\]|\\.)*""";
-		Match match = Regex.Match(json, $@"(?<!\\)""animation_names""\s*:\s*\[\s*(?:({text})\s*(?:,\s*({text})\s*)*)?\]");
-		return match.Success ? match.Groups[1].Captures.Count + match.Groups[2].Captures.Count : null;
+		return Regex.IsMatch(json, $@"(?<!\\)""animation_names""\s*:\s*\[\s*(?:{text}\s*(?:,\s*{text}\s*)*)?\]")
+			? JsonUtility.FromJson<RequestData>(json).animation_names
+			: null;
 	}
 
 	static void Set(string id, StateData data, bool finished)

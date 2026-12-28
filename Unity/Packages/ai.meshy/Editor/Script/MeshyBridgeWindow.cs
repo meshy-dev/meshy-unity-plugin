@@ -58,18 +58,18 @@ public class MeshyBridgeWindow : EditorWindow
 	internal class ImportOutcome
 	{
 		public readonly string id;
-		readonly int? expectedAnimations;
+		readonly string[] requestedAnimations;
 		readonly List<string> animations = new();
 		string error;
 
-		public ImportOutcome(string id, int? expectedAnimations)
+		public ImportOutcome(string id, string[] requestedAnimations)
 		{
 			this.id = id;
-			this.expectedAnimations = expectedAnimations;
+			this.requestedAnimations = requestedAnimations;
 		}
 
 		// An empty list was sent: Unity would add a clip that holds the rest pose
-		public bool RigOnly => expectedAnimations == 0;
+		public bool RigOnly => requestedAnimations?.Length == 0;
 
 		public void AddAnimations(IEnumerable<string> names) => animations.AddRange(names);
 
@@ -84,7 +84,7 @@ public class MeshyBridgeWindow : EditorWindow
 			if (error != null)
 				MeshyImportResults.SetError(id, error);
 			else
-				MeshyImportResults.SetImported(id, animations.ToArray(), expectedAnimations);
+				MeshyImportResults.SetImported(id, animations.ToArray(), requestedAnimations);
 		}
 	}
 
@@ -432,7 +432,7 @@ public class MeshyBridgeWindow : EditorWindow
 						path = filePath,
 						name = data.name ?? "",
 						frameRate = data.frameRate,
-						outcome = new(importId, MeshyImportResults.ExpectedAnimationCount(jsonBody))
+						outcome = new(importId, MeshyImportResults.RequestedAnimations(jsonBody))
 					});
 			}
 		}
