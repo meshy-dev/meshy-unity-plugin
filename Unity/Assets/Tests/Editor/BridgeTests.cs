@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using UnityEngine.UIElements;
@@ -150,6 +151,8 @@ public class BridgeTests
 	[UnityTest]
 	public IEnumerator DrawsOnlyWhenSomethingChanged()
 	{
+		if (Application.isBatchMode || SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
+			Assert.Ignore("Needs a window on screen. Run this test in an open editor.");
 		window.Show();
 		try
 		{
@@ -163,7 +166,6 @@ public class BridgeTests
 			};
 			window.Repaint();
 			for (int i = 0; i < 60; i++) yield return null;
-			if (draws == 0) Assert.Ignore("Windows are not drawn here. Run this test in an open editor.");
 
 			draws = 0;
 			for (int i = 0; i < 60; i++) yield return null;
