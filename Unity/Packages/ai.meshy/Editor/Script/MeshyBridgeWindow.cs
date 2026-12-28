@@ -657,7 +657,18 @@ public class MeshyBridgeWindow : EditorWindow
 		}
 
 		// Runs after the scene placements queued above
-		EditorApplication.delayCall += transfer.outcome.Finish;
+		OnNextUpdate(transfer.outcome.Finish);
+	}
+
+	// Not EditorApplication.delayCall: it can wait until the editor is in front, and the user is in the browser
+	static void OnNextUpdate(Action action)
+	{
+		void Run()
+		{
+			EditorApplication.update -= Run;
+			action();
+		}
+		EditorApplication.update += Run;
 	}
 
 	// The message is left out: it can hold file names, which can be animation names
@@ -665,7 +676,7 @@ public class MeshyBridgeWindow : EditorWindow
 
 	static void PlaceLater(ImportOutcome outcome, GameObject importedObject, Action<GameObject> place)
 	{
-		EditorApplication.delayCall += () =>
+		OnNextUpdate(() =>
 		{
 			try
 			{
@@ -679,7 +690,7 @@ public class MeshyBridgeWindow : EditorWindow
 				LogException(e);
 				outcome.Fail("the model was imported but could not be placed in the scene");
 			}
-		};
+		});
 	}
 
 	/// <summary>The animations Unity made from a model file, under the names they have in that file.</summary>
