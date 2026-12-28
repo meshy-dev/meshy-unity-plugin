@@ -91,7 +91,7 @@ internal static class MeshyImportResults
 	/// <summary>The message goes to the web page: no URL, local path or animation name.</summary>
 	public static void SetError(string id, string message) => Set(id, new ErrorData { status = "error", message = message }, true);
 
-	/// <summary>With an expected count, extra animations are listed but not counted, so they cannot hide a missing one.</summary>
+	/// <summary>The count never exceeds the expected one. A renamed animation counts as imported; clients compare the names themselves.</summary>
 	public static void SetImported(string id, string[] animations, int? expectedCount) =>
 		Set(id, expectedCount is { } expected
 			? new ImportedDataWithExpected { status = "ok", imported_animations = animations, imported_animation_count = Math.Min(animations.Length, expected), expected_animation_count = expected }
