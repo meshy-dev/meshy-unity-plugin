@@ -42,6 +42,11 @@ public class MeshyBridgeWindow : EditorWindow
 
 	GUIContent runButtonContent;
 	GUIContent stopButtonContent;
+	GUIContent groundContent;
+	// Not kept over a script reload, where Unity would bring back an empty style instead of null
+	[NonSerialized] GUIStyle buttonStyle;
+	[NonSerialized] bool styleIsDark;
+	bool shownRunning;
 
 	static bool _standOnGround = true;
 	[Serializable]
@@ -100,32 +105,48 @@ public class MeshyBridgeWindow : EditorWindow
 	{
 		runButtonContent = new("Run Bridge");
 		stopButtonContent = new("Bridge ON");
+		groundContent = new("Stand on Ground", "If enabled, imported models will be placed on the Y=0 plane.");
 
 		_tempCachePath = Application.temporaryCachePath;
 		EditorApplication.update += Update;
+		EditorApplication.update += RepaintOnChange;
 		StartServer();
 	}
 
 	void OnDisable()
 	{
 		EditorApplication.update -= Update;
+		EditorApplication.update -= RepaintOnChange;
 		StopServer(true);
+	}
+
+	// The server thread changes IsRunning, so the button cannot ask for its own redraw
+	void RepaintOnChange()
+	{
+		if (IsRunning == shownRunning) return;
+		shownRunning = IsRunning;
+		Repaint();
 	}
 
 	void OnGUI()
 	{
+		bool running = IsRunning;
+		if (buttonStyle == null || styleIsDark != EditorGUIUtility.isProSkin)
+		{
+			styleIsDark = EditorGUIUtility.isProSkin;
+			buttonStyle = new(GUI.skin.button) { fontSize = 14, fontStyle = FontStyle.Bold, fixedHeight = 40 };
+		}
+
 		EditorGUILayout.BeginVertical();
 		GUILayout.Space(10);
-		GUIStyle buttonStyle = new(GUI.skin.button) { fontSize = 14, fontStyle = FontStyle.Bold, fixedHeight = 40 };
 		Color originalColor = GUI.backgroundColor;
-		if (IsRunning) GUI.backgroundColor = new Color(0.4f, 0.6f, 1.0f);
-		GUIContent currentContent = IsRunning ? stopButtonContent : runButtonContent;
+		if (running) GUI.backgroundColor = new Color(0.4f, 0.6f, 1.0f);
+		GUIContent currentContent = running ? stopButtonContent : runButtonContent;
 		if (GUILayout.Button(currentContent, buttonStyle)) ToggleBridgeState();
 		GUI.backgroundColor = originalColor; 
 		GUILayout.Space(5);
-		_standOnGround = EditorGUILayout.Toggle(new GUIContent("Stand on Ground", "If enabled, imported models will be placed on the Y=0 plane."), _standOnGround);
+		_standOnGround = EditorGUILayout.Toggle(groundContent, _standOnGround);
 		EditorGUILayout.EndVertical();
-		Repaint();
 	}
 
 	void ToggleBridgeState()

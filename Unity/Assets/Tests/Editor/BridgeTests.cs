@@ -14,6 +14,7 @@ using UnityEditor;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
+using UnityEngine.UIElements;
 
 /// <summary>Sends models to the running bridge over HTTP. Port 5326 must be free.</summary>
 public class BridgeTests
@@ -143,6 +144,37 @@ public class BridgeTests
 		string path = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(Placed().Single());
 		Assert.IsEmpty(AssetDatabase.LoadAllAssetsAtPath(path).OfType<AnimationClip>());
 		Assert.IsNotNull(Placed().Single().GetComponentInChildren<SkinnedMeshRenderer>());
+	}
+
+	[UnityTest]
+	public IEnumerator DrawsOnlyWhenSomethingChanged()
+	{
+		window.Show();
+		try
+		{
+			int draws = 0;
+			window.rootVisualElement.panel.visualTree.Q<IMGUIContainer>().onGUIHandler += () =>
+			{
+				if (Event.current.type == EventType.Repaint) draws++;
+			};
+			window.Repaint();
+			for (int i = 0; i < 60; i++) yield return null;
+			if (draws == 0) Assert.Ignore("Windows are not drawn here. Run this test in an open editor.");
+
+			draws = 0;
+			for (int i = 0; i < 60; i++) yield return null;
+			Assert.That(draws, Is.LessThan(5));
+
+			draws = 0;
+			MeshyBridgeWindow.StopServer();
+			for (int i = 0; i < 600 && draws == 0; i++) yield return null;
+			Assert.IsFalse(MeshyBridgeWindow.IsRunning);
+			Assert.That(draws, Is.GreaterThan(0));
+		}
+		finally
+		{
+			window.Close();
+		}
 	}
 
 	[UnityTest]
