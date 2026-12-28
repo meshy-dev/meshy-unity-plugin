@@ -114,7 +114,7 @@ taskkill /PID <PID> /F
 ## Technical Details
 
 ### Server Configuration
-- **Port**: 5326 (TCP)
+- **Port**: 5326 (TCP), reachable from this computer only
 - **Protocol**: HTTP/1.1
 - **CORS**: Enabled for Meshy domains only
 - **Endpoints**:

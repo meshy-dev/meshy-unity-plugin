@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -153,9 +154,12 @@ public class BridgeTests
 		try
 		{
 			int draws = 0;
+			bool drawnRunning = false;
 			window.rootVisualElement.panel.visualTree.Q<IMGUIContainer>().onGUIHandler += () =>
 			{
-				if (Event.current.type == EventType.Repaint) draws++;
+				if (Event.current.type != EventType.Repaint) return;
+				draws++;
+				drawnRunning = MeshyBridgeWindow.IsRunning;
 			};
 			window.Repaint();
 			for (int i = 0; i < 60; i++) yield return null;
@@ -165,11 +169,11 @@ public class BridgeTests
 			for (int i = 0; i < 60; i++) yield return null;
 			Assert.That(draws, Is.LessThan(5));
 
-			draws = 0;
+			Assert.IsTrue(drawnRunning);
 			MeshyBridgeWindow.StopServer();
-			for (int i = 0; i < 600 && draws == 0; i++) yield return null;
-			Assert.IsFalse(MeshyBridgeWindow.IsRunning);
-			Assert.That(draws, Is.GreaterThan(0));
+			double deadline = EditorApplication.timeSinceStartup + 10;
+			while (drawnRunning && EditorApplication.timeSinceStartup < deadline) yield return null;
+			Assert.IsFalse(drawnRunning, "still shows the bridge as running");
 		}
 		finally
 		{
@@ -183,7 +187,15 @@ public class BridgeTests
 		byte[] fbx = File.ReadAllBytes(Fbx);
 		yield return Import(Zip(("a.fbx", fbx), ("b.fbx", fbx)));
 		StringAssert.Contains("\"imported_animation_count\":4", result);
-		Assert.AreEqual(2, Placed().Length);
+		GameObject[] models = Placed();
+		Assert.AreEqual(2, models.Length);
+
+		// Made within one second, and still each model has its own folder with its own materials
+		string[] folders = models.Select(m => Path.GetDirectoryName(PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(m))).ToArray();
+		CollectionAssert.AllItemsAreUnique(folders);
+		for (int i = 0; i < models.Length; i++)
+			foreach (Material material in models[i].GetComponentInChildren<Renderer>().sharedMaterials)
+				Assert.AreEqual(folders[i], Path.GetDirectoryName(AssetDatabase.GetAssetPath(material)));
 	}
 
 	[UnityTest]
@@ -222,6 +234,7 @@ public class BridgeTests
 		{
 			("GET", "/status", null, 200, "\"plugin_version\":\"" + JsonUtility.FromJson<Package>(File.ReadAllText("Packages/ai.meshy/package.json")).version + "\""),
 			("GET", "/status", null, 200, "\"version\":\"" + Application.unityVersion + "\""),
+			("GET", "/status?t=1", "https://www.meshy.ai", 200, "\"dcc\":\"unity\""),
 			("GET", "/import_result", null, 400, "missing or invalid id"),
 			("GET", "/import_result?id=a%20b", null, 400, "missing or invalid id"),
 			("GET", "/import_result?id=unknown", "https://www.meshy.ai", 404, "import not found"),
@@ -235,6 +248,29 @@ public class BridgeTests
 			yield return Wait(reply);
 			Assert.AreEqual(c.status, reply.Result.status, c.path);
 			StringAssert.Contains(c.body, reply.Result.body);
+		}
+	}
+
+	[UnityTest]
+	public IEnumerator OnlyThisComputerCanConnect()
+	{
+		yield return WaitForServer();
+		Task<string> local = Task.Run(() => Http.GetStringAsync("http://localhost:5326/status"));
+		yield return Wait(local);
+		StringAssert.Contains("\"dcc\":\"unity\"", local.Result);
+
+		IPAddress[] others = NetworkInterface.GetAllNetworkInterfaces()
+			.Where(n => n.OperationalStatus == OperationalStatus.Up)
+			.SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+			.Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a)).ToArray();
+		if (others.Length == 0) Assert.Ignore("This computer has no network address.");
+		foreach (IPAddress address in others)
+		{
+			using TcpClient client = new();
+			Task connect = client.ConnectAsync(address, 5326);
+			double deadline = EditorApplication.timeSinceStartup + 5;
+			while (!connect.IsCompleted && EditorApplication.timeSinceStartup < deadline) yield return null;
+			Assert.AreNotEqual(TaskStatus.RanToCompletion, connect.Status, "reachable from the network");
 		}
 	}
 

@@ -186,7 +186,7 @@ public class MeshyBridgeWindow : EditorWindow
 	{
 		try
 		{
-			listener = new TcpListener(IPAddress.Any, 5326);
+			listener = new TcpListener(IPAddress.Loopback, 5326);
 			listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
 			listener.Start();
 			IsRunning = true;
@@ -328,6 +328,7 @@ public class MeshyBridgeWindow : EditorWindow
 
 			string method = requestParts[0];
 			string path = requestParts[1];
+			string route = path.Split('?')[0];
 			origin = GetHeaderValue(requestLines, "Origin");
 
 			if (method == "OPTIONS")
@@ -336,13 +337,13 @@ public class MeshyBridgeWindow : EditorWindow
 				return;
 			}
 
-			if (method == "GET" && (path == "/status" || path == "/ping"))
+			if (method == "GET" && (route == "/status" || route == "/ping"))
 			{
 				SendStatusResponse(stream, origin);
 				return;
 			}
 
-			if (method == "GET" && path.Split('?')[0] == "/import_result")
+			if (method == "GET" && route == "/import_result")
 			{
 				if (!string.IsNullOrEmpty(origin) && !IsAllowedOrigin(origin))
 					throw new BridgeException(403, "origin not allowed");
@@ -725,6 +726,15 @@ public class MeshyBridgeWindow : EditorWindow
 			.Select(clip => takes.Count(take => take.name == clip.name) == 1 ? takes.First(take => take.name == clip.name).takeName : clip.name);
 	}
 
+	// Models with the same name can arrive within one second
+	static string UnusedPath(string path, string extension = "")
+	{
+		string unused = path + extension;
+		for (int i = 2; File.Exists(unused) || Directory.Exists(unused); i++)
+			unused = $"{path}_{i}{extension}";
+		return unused;
+	}
+
 	static void ImportModelWithMaterial(MeshTransfer transfer)
 	{
 		try
@@ -743,8 +753,8 @@ public class MeshyBridgeWindow : EditorWindow
 			if (string.IsNullOrEmpty(extension))
 				extension = $".{transfer.file_format}";
 
-			string uniqueFileName = $"{modelName}_{DateTime.Now:yyyyMMdd_HHmmss}{extension}";
-			string relativePath = Path.Combine(importDir, uniqueFileName);
+			string relativePath = UnusedPath(Path.Combine(importDir, $"{modelName}_{DateTime.Now:yyyyMMdd_HHmmss}"), extension);
+			string uniqueFileName = Path.GetFileName(relativePath);
 
 			if (!File.Exists(transfer.path))
 			{
@@ -935,8 +945,7 @@ public class MeshyBridgeWindow : EditorWindow
 			string modelName = string.IsNullOrEmpty(transfer.name) ? "Meshy_Model" : transfer.name;
 			modelName = string.Join("_", modelName.Split(Path.GetInvalidFileNameChars()));
 
-			string modelFolderName = $"{modelName}_{DateTime.Now:yyyyMMdd_HHmmss}";
-			string modelDir = Path.Combine(importDir, modelFolderName);
+			string modelDir = UnusedPath(Path.Combine(importDir, $"{modelName}_{DateTime.Now:yyyyMMdd_HHmmss}"));
 			Directory.CreateDirectory(modelDir);
 
 			string fbxFileName = Path.GetFileName(transfer.path);
